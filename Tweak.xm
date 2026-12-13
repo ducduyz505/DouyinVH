@@ -2,7 +2,6 @@
 #import <objc/runtime.h>
 
 static NSString * const kDYVNEnabledKey = @"DYVN_Enabled";
-static NSString * const kDYVNSubModeKey = @"DYVN_SubTranslateEnabled";
 static NSString * const kDYVNFloatingBtnKey = @"DYVN_FloatingTranslateBtnEnabled";
 static NSString * const kDYVNFontStyleKey = @"DYVN_FontStyleMode"; // 0: Mặc định, 1: AvenirNext, 2: Menlo, 3: SystemRounded
 
@@ -20,17 +19,6 @@ static BOOL dyvnIsEnabled(void) {
 static void dyvnSetEnabled(BOOL enabled) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setBool:enabled forKey:kDYVNEnabledKey];
-    [ud synchronize];
-}
-
-static BOOL dyvnSubTranslateEnabled(void) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    return [ud objectForKey:kDYVNSubModeKey] ? [ud boolForKey:kDYVNSubModeKey] : YES;
-}
-
-static void dyvnSetSubTranslateEnabled(BOOL enabled) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setBool:enabled forKey:kDYVNSubModeKey];
     [ud synchronize];
 }
 
@@ -439,10 +427,6 @@ static NSString *dyvnTranslate(NSString *raw) {
         return exactMap[trimmed];
     }
 
-    if (!dyvnSubTranslateEnabled()) {
-        return raw;
-    }
-
     NSRange vnRange = [raw rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđĐ"]];
     if (raw.length <= 28 && vnRange.location == NSNotFound) {
         NSMutableString *result = [raw mutableCopy];
@@ -466,12 +450,22 @@ static NSString *dyvnTranslate(NSString *raw) {
     return raw;
 }
 
-static NSString *dyvnFormatCommentPreview(NSString *text) {
+static NSCache<NSString *, NSString *> *dyvnOnlineCache(void) {
+    static NSCache<NSString *, NSString *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 256;
+    });
+    return cache;
+}
+
+static NSString *dyvnOfflineFallbackPreview(NSString *text) {
     if (![text isKindOfClass:[NSString class]] || text.length == 0) return @"";
 
     NSDictionary<NSString *, NSString *> *exactMap = dyvnExactDict();
     if (exactMap[text]) {
-        return [NSString stringWithFormat:@"%@ (%@)", text, exactMap[text]];
+        return exactMap[text];
     }
 
     NSMutableString *out = [text mutableCopy];
@@ -481,17 +475,116 @@ static NSString *dyvnFormatCommentPreview(NSString *text) {
         NSString *vi = pair[1];
         if ([out containsString:cn]) {
             [out replaceOccurrencesOfString:cn
-                                   withString:[NSString stringWithFormat:@"%@ [%@]", cn, vi]
+                                   withString:vi
                                       options:0
                                         range:NSMakeRange(0, out.length)];
             matched = YES;
         }
     }
+    return matched ? [out copy] : nil;
+}
 
-    if (!matched) {
-        return [NSString stringWithFormat:@"%@\n   (Chưa có từ điển tự động cho câu này)", text];
+static NSString *dyvnExtractGoogleTranslateText(id jsonObj) {
+    if (![jsonObj isKindOfClass:[NSArray class]]) return nil;
+    NSArray *outer = (NSArray *)jsonObj;
+    if (outer.count == 0 || ![outer[0] isKindOfClass:[NSArray class]]) return nil;
+
+    NSMutableString *sb = [NSMutableString string];
+    for (id item in (NSArray *)outer[0]) {
+        if ([item isKindOfClass:[NSArray class]] && [(NSArray *)item count] > 0) {
+            id seg = [(NSArray *)item objectAtIndex:0];
+            if ([seg isKindOfClass:[NSString class]] && [(NSString *)seg length] > 0) {
+                [sb appendString:(NSString *)seg];
+            }
+        }
     }
-    return [out copy];
+    return sb.length > 0 ? [sb copy] : nil;
+}
+
+static void dyvnTranslateBatchOnline(NSArray<NSString *> *items, void (^completion)(NSArray<NSString *> *lines)) {
+    if (!items || items.count == 0) {
+        if (completion) completion(@[]);
+        return;
+    }
+
+    NSMutableArray<NSString *> *results = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        [results addObject:@""];
+    }
+
+    NSCache<NSString *, NSString *> *cache = dyvnOnlineCache();
+    NSMutableArray<NSNumber *> *pendingIndices = [NSMutableArray array];
+
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSString *src = items[i];
+        NSString *cached = [cache objectForKey:src];
+        if (cached.length > 0) {
+            results[i] = [NSString stringWithFormat:@"%@\n   ↳ %@", src, cached];
+        } else {
+            [pendingIndices addObject:@(i)];
+        }
+    }
+
+    if (pendingIndices.count == 0) {
+        if (completion) completion([results copy]);
+        return;
+    }
+
+    __block NSUInteger remaining = pendingIndices.count;
+    NSURLSession *session = [NSURLSession sharedSession];
+    NSCharacterSet *allowed = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
+    [(NSMutableCharacterSet *)allowed removeCharactersInString:@"&=+?/"];
+
+    for (NSNumber *idxNum in pendingIndices) {
+        NSUInteger idx = [idxNum unsignedIntegerValue];
+        NSString *src = items[idx];
+        NSString *encoded = [src stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+        NSString *urlStr = [NSString stringWithFormat:
+                            @"https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t&q=%@",
+                            encoded];
+        NSURL *url = [NSURL URLWithString:urlStr];
+        if (!url) {
+            NSString *fb = dyvnOfflineFallbackPreview(src) ?: @"(Lỗi mã hóa URL)";
+            results[idx] = [NSString stringWithFormat:@"%@\n   ↳ %@", src, fb];
+            remaining--;
+            if (remaining == 0 && completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{ completion([results copy]); });
+            }
+            continue;
+        }
+
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:8.0];
+        [req setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req
+                                              completionHandler:^(NSData * _Nullable data,
+                                                                  NSURLResponse * _Nullable response,
+                                                                  NSError * _Nullable error) {
+            NSString *translated = nil;
+            if (!error && data.length > 0) {
+                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                translated = dyvnExtractGoogleTranslateText(json);
+            }
+
+            if (translated.length > 0) {
+                [cache setObject:translated forKey:src];
+                results[idx] = [NSString stringWithFormat:@"%@\n   ↳ %@", src, translated];
+            } else {
+                NSString *fb = dyvnOfflineFallbackPreview(src) ?: @"(Không dịch được lúc này)";
+                results[idx] = [NSString stringWithFormat:@"%@\n   ↳ %@", src, fb];
+            }
+
+            remaining--;
+            if (remaining == 0 && completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion([results copy]);
+                });
+            }
+        }];
+        [task resume];
+    }
 }
 
 static UIWindow *dyvnKeyWindow(void) {
@@ -602,11 +695,14 @@ static void dyvnTranslateCurrentVideoTitle(void) {
     }
 
     NSUInteger limit = MIN((NSUInteger)3, found.count);
-    NSMutableString *out = [NSMutableString string];
-    for (NSUInteger i = 0; i < limit; i++) {
-        [out appendFormat:@"• %@\n\n", dyvnFormatCommentPreview(found[i])];
-    }
-    dyvnShowResultModal(@"Tiêu đề / nội dung video", out);
+    NSArray<NSString *> *slice = [found subarrayWithRange:NSMakeRange(0, limit)];
+    dyvnTranslateBatchOnline(slice, ^(NSArray<NSString *> *lines) {
+        NSMutableString *out = [NSMutableString string];
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            [out appendFormat:@"• %@\n\n", lines[i]];
+        }
+        dyvnShowResultModal(@"Tiêu đề / nội dung video", out);
+    });
 }
 
 static void dyvnTranslateVisibleComments(void) {
@@ -627,11 +723,14 @@ static void dyvnTranslateVisibleComments(void) {
     }
 
     NSUInteger limit = MIN((NSUInteger)6, found.count);
-    NSMutableString *out = [NSMutableString string];
-    for (NSUInteger i = 0; i < limit; i++) {
-        [out appendFormat:@"%lu. %@\n\n", (unsigned long)(i + 1), dyvnFormatCommentPreview(found[i])];
-    }
-    dyvnShowResultModal(@"Bình luận đang xem", out);
+    NSArray<NSString *> *slice = [found subarrayWithRange:NSMakeRange(0, limit)];
+    dyvnTranslateBatchOnline(slice, ^(NSArray<NSString *> *lines) {
+        NSMutableString *out = [NSMutableString string];
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            [out appendFormat:@"%lu. %@\n\n", (unsigned long)(i + 1), lines[i]];
+        }
+        dyvnShowResultModal(@"Bình luận đang xem", out);
+    });
 }
 
 static void dyvnRunJunkCleanerWithReport(void) {
@@ -760,14 +859,12 @@ static void dyvnShowAuthorMenu(void) {
     if (!host) return;
 
     BOOL mainOn = dyvnIsEnabled();
-    BOOL subOn = dyvnSubTranslateEnabled();
     BOOL floatOn = dyvnFloatingBtnEnabled();
     NSString *fontName = dyvnFontModeName(dyvnFontMode());
 
     NSString *msg = [NSString stringWithFormat:
-                     @"Dev by Đức Duy (QiCutee)\nViệt hóa: %@ | Cụm ngắn: %@\nNút VD/Cmt: %@ | Font: %@",
+                     @"Dev by Đức Duy (QiCutee)\nViệt hóa: %@\nNút VD/Cmt: %@ | Font: %@",
                      mainOn ? @"Bật" : @"Tắt",
-                     subOn ? @"Bật" : @"Tắt",
                      floatOn ? @"Bật" : @"Tắt",
                      fontName];
 
@@ -779,12 +876,6 @@ static void dyvnShowAuthorMenu(void) {
                                              style:UIAlertActionStyleDefault
                                            handler:^(__unused UIAlertAction *a) {
         dyvnSetEnabled(!mainOn);
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:subOn ? @"Tắt dịch cụm ngắn" : @"Bật dịch cụm ngắn"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(__unused UIAlertAction *a) {
-        dyvnSetSubTranslateEnabled(!subOn);
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:floatOn ? @"Tắt nút dịch VD/Cmt" : @"Bật nút dịch VD/Cmt"
