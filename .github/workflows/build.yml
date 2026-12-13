@@ -16,19 +16,31 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y fakeroot git perl clang lld llvm libc6-dev curl xz-utils unzip
+          sudo apt-get install -y fakeroot git perl clang lld llvm libc6-dev curl xz-utils unzip python3
 
-      - name: Setup Theos and iOS SDK
+      - name: Setup Theos, Toolchain and iOS SDK
         run: |
           git clone --depth=1 --recursive --shallow-submodules https://github.com/theos/theos.git $HOME/theos
           mkdir -p $HOME/theos/sdks $HOME/theos/toolchain/linux/iphone/bin
-          ln -s $(which clang) $HOME/theos/toolchain/linux/iphone/bin/clang
-          ln -s $(which clang++) $HOME/theos/toolchain/linux/iphone/bin/clang++
-          ln -s $(which ld64.lld) $HOME/theos/toolchain/linux/iphone/bin/ld64.lld
-          ln -s $(which ld64.lld) $HOME/theos/toolchain/linux/iphone/bin/ld
-          ln -s $(which llvm-ar) $HOME/theos/toolchain/linux/iphone/bin/ar
-          ln -s $(which llvm-strip) $HOME/theos/toolchain/linux/iphone/bin/strip
-          ln -s $(which true) $HOME/theos/toolchain/linux/iphone/bin/ldid
+
+          cat << 'EOF' > $HOME/theos/toolchain/linux/iphone/bin/clang
+          #!/usr/bin/env bash
+          exec /usr/bin/clang -nostdinc++ -fno-modules "$@"
+          EOF
+          chmod +x $HOME/theos/toolchain/linux/iphone/bin/clang
+
+          cat << 'EOF' > $HOME/theos/toolchain/linux/iphone/bin/clang++
+          #!/usr/bin/env bash
+          exec /usr/bin/clang++ -nostdinc++ -fno-modules "$@"
+          EOF
+          chmod +x $HOME/theos/toolchain/linux/iphone/bin/clang++
+
+          ln -sf $(which ld64.lld) $HOME/theos/toolchain/linux/iphone/bin/ld64.lld
+          ln -sf $(which ld64.lld) $HOME/theos/toolchain/linux/iphone/bin/ld
+          ln -sf $(which llvm-ar) $HOME/theos/toolchain/linux/iphone/bin/ar
+          ln -sf $(which llvm-strip) $HOME/theos/toolchain/linux/iphone/bin/strip
+          ln -sf $(which true) $HOME/theos/toolchain/linux/iphone/bin/ldid
+
           curl -fSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o sdk.tar.xz
           tar -xJf sdk.tar.xz -C $HOME/theos/sdks
           rm sdk.tar.xz
@@ -36,6 +48,7 @@ jobs:
 
       - name: Build tweak with Theos
         run: |
+          make clean || true
           make FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless DouyinVN_LDFLAGS="-fuse-ld=lld"
 
       - name: Collect build artifacts
