@@ -225,7 +225,7 @@ static void dyvnShowAuthorMenu(void) {
                                              style:UIAlertActionStyleCancel
                                            handler:nil]];
 
-    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
         sheet.popoverPresentationController.sourceView = host.view;
         sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(host.view.bounds),
                                                                   CGRectGetMidY(host.view.bounds), 1, 1);
@@ -278,7 +278,11 @@ static BOOL dyvnIsSettingsTableView(UITableView *tv) {
     btn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     btn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.12f];
     btn.layer.cornerRadius = 10.0f;
-    btn.tintColor = [UIColor systemCyanColor];
+    if (@available(iOS 15.0, *)) {
+        btn.tintColor = [UIColor systemCyanColor];
+    } else {
+        btn.tintColor = [UIColor colorWithRed:0.20f green:0.80f blue:0.95f alpha:1.0f];
+    }
     btn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
     [btn setTitle:@"Douyin VN • Menu Tác Giả (Đức Duy)" forState:UIControlStateNormal];
     [btn addTarget:[DYVNMenuTrigger class] action:@selector(openMenuFromSettingsButton) forControlEvents:UIControlEventTouchUpInside];
