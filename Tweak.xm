@@ -30,6 +30,11 @@ static void dyvnSetSubTranslateEnabled(BOOL enabled) {
     [ud synchronize];
 }
 
+static BOOL dyvnIsAtLeastIOS(NSInteger major, NSInteger minor) {
+    NSOperatingSystemVersion ver = { major, minor, 0 };
+    return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:ver];
+}
+
 static NSDictionary<NSString *, NSString *> *dyvnExactDict(void) {
     static NSDictionary<NSString *, NSString *> *dict = nil;
     static dispatch_once_t onceToken;
@@ -149,7 +154,7 @@ static NSString *dyvnTranslate(NSString *raw) {
 
 static UIViewController *dyvnTopVC(void) {
     UIViewController *top = nil;
-    if (@available(iOS 13.0, *)) {
+    if (dyvnIsAtLeastIOS(13, 0)) {
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if (scene.activationState == UISceneActivationStateForegroundActive &&
                 [scene isKindOfClass:[UIWindowScene class]]) {
@@ -176,7 +181,7 @@ static UIViewController *dyvnTopVC(void) {
 static void dyvnOpenURL(NSString *urlStr) {
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) return;
-    if (@available(iOS 10.0, *)) {
+    if (dyvnIsAtLeastIOS(10, 0)) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
     }
 }
@@ -278,8 +283,11 @@ static BOOL dyvnIsSettingsTableView(UITableView *tv) {
     btn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     btn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.12f];
     btn.layer.cornerRadius = 10.0f;
-    if (@available(iOS 15.0, *)) {
+    if (dyvnIsAtLeastIOS(15, 0)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
         btn.tintColor = [UIColor systemCyanColor];
+#pragma clang diagnostic pop
     } else {
         btn.tintColor = [UIColor colorWithRed:0.20f green:0.80f blue:0.95f alpha:1.0f];
     }
