@@ -4,6 +4,7 @@
 static NSString * const kDYVNEnabledKey = @"DYVN_Enabled";
 static NSString * const kDYVNSubModeKey = @"DYVN_SubTranslateEnabled";
 static NSString * const kDYVNFloatingBtnKey = @"DYVN_FloatingTranslateBtnEnabled";
+static NSString * const kDYVNFontStyleKey = @"DYVN_FontStyleMode"; // 0: Mặc định, 1: AvenirNext, 2: Menlo, 3: SystemRounded
 
 static NSInteger const kDYVNHeaderTag = 889911;
 static NSInteger const kDYVNFloatingBtnTag = 889922;
@@ -44,9 +45,53 @@ static void dyvnSetFloatingBtnEnabled(BOOL enabled) {
     [ud synchronize];
 }
 
+static NSInteger dyvnFontMode(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    return [ud objectForKey:kDYVNFontStyleKey] ? [ud integerForKey:kDYVNFontStyleKey] : 0;
+}
+
+static void dyvnSetFontMode(NSInteger mode) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setInteger:mode forKey:kDYVNFontStyleKey];
+    [ud synchronize];
+}
+
+static NSString *dyvnFontModeName(NSInteger mode) {
+    switch (mode) {
+        case 1: return @"Avenir Next";
+        case 2: return @"Menlo";
+        case 3: return @"System Rounded";
+        default: return @"Mặc định";
+    }
+}
+
 static BOOL dyvnIsAtLeastIOS(NSInteger major, NSInteger minor) {
     NSOperatingSystemVersion ver = { major, minor, 0 };
     return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:ver];
+}
+
+static UIFont *dyvnMapFont(UIFont *origFont) {
+    NSInteger mode = dyvnFontMode();
+    if (mode == 0 || !origFont) return origFont;
+
+    CGFloat size = origFont.pointSize > 0 ? origFont.pointSize : 14.0f;
+    if (mode == 1) {
+        UIFont *f = [UIFont fontWithName:@"AvenirNext-Medium" size:size];
+        return f ?: [UIFont fontWithName:@"AvenirNext-Regular" size:size] ?: origFont;
+    } else if (mode == 2) {
+        UIFont *f = [UIFont fontWithName:@"Menlo-Regular" size:size];
+        return f ?: [UIFont monospacedSystemFontOfSize:size weight:UIFontWeightRegular];
+    } else if (mode == 3) {
+        if (dyvnIsAtLeastIOS(13, 0)) {
+            UIFont *base = [UIFont systemFontOfSize:size weight:UIFontWeightRegular];
+            UIFontDescriptor *desc = [base.fontDescriptor fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded];
+            if (desc) {
+                return [UIFont fontWithDescriptor:desc size:size];
+            }
+        }
+        return origFont;
+    }
+    return origFont;
 }
 
 static BOOL dyvnContainsChinese(NSString *str) {
@@ -62,12 +107,119 @@ static BOOL dyvnContainsChinese(NSString *str) {
     return NO;
 }
 
+static unsigned long long dyvnDirectorySizeAtPath(NSString *path, NSFileManager *fm) {
+    if (!path || path.length == 0) return 0;
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:path isDirectory:&isDir]) return 0;
+
+    NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if (!isDir) {
+        return [attrs[NSFileSize] unsignedLongLongValue];
+    }
+
+    unsigned long long total = 0;
+    NSArray<NSString *> *subpaths = [fm subpathsAtPath:path];
+    for (NSString *rel in subpaths) {
+        NSString *full = [path stringByAppendingPathComponent:rel];
+        NSDictionary<NSFileAttributeKey, id> *fAttrs = [fm attributesOfItemAtPath:full error:nil];
+        if ([fAttrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            total += [fAttrs[NSFileSize] unsignedLongLongValue];
+        }
+    }
+    return total;
+}
+
+static NSString *dyvnFormatBytes(unsigned long long bytes) {
+    if (bytes < 1024) {
+        return [NSString stringWithFormat:@"%llu B", bytes];
+    } else if (bytes < 1024ULL * 1024ULL) {
+        return [NSString stringWithFormat:@"%.1f KB", (double)bytes / 1024.0];
+    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+        return [NSString stringWithFormat:@"%.2f MB", (double)bytes / (1024.0 * 1024.0)];
+    } else {
+        return [NSString stringWithFormat:@"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0)];
+    }
+}
+
+static NSArray<NSString *> *dyvnCacheTargetPaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSString *cacheDir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+    if (cacheDir.length > 0) {
+        [paths addObject:cacheDir];
+    }
+
+    NSString *appSupportDir = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+    if (appSupportDir.length > 0) {
+        NSString *gurdCache = [appSupportDir stringByAppendingPathComponent:@"gurd_cache"];
+        if (![paths containsObject:gurdCache]) {
+            [paths addObject:gurdCache];
+        }
+    }
+
+    NSString *homeDir = NSHomeDirectory();
+    if (homeDir.length > 0) {
+        NSString *tmpFromHome = [homeDir stringByAppendingPathComponent:@"tmp"];
+        if (![paths containsObject:tmpFromHome]) {
+            [paths addObject:tmpFromHome];
+        }
+        NSString *gurdFromHome = [homeDir stringByAppendingPathComponent:@"Library/Application Support/gurd_cache"];
+        if (![paths containsObject:gurdFromHome]) {
+            [paths addObject:gurdFromHome];
+        }
+    }
+
+    NSString *nsTmp = NSTemporaryDirectory();
+    if (nsTmp.length > 0 && ![paths containsObject:nsTmp]) {
+        [paths addObject:nsTmp];
+    }
+    return paths;
+}
+
+static void dyvnCleanJunkFiles(NSString **outReportTitle, NSString **outReportMessage) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *targets = dyvnCacheTargetPaths();
+
+    unsigned long long beforeBytes = 0;
+    for (NSString *dir in targets) {
+        beforeBytes += dyvnDirectorySizeAtPath(dir, fm);
+    }
+
+    NSUInteger deletedCount = 0;
+    for (NSString *dir in targets) {
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) continue;
+
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *item in items) {
+            NSString *fullPath = [dir stringByAppendingPathComponent:item];
+            NSError *rmErr = nil;
+            if ([fm removeItemAtPath:fullPath error:&rmErr] && !rmErr) {
+                deletedCount++;
+            }
+        }
+    }
+
+    unsigned long long afterBytes = 0;
+    for (NSString *dir in targets) {
+        afterBytes += dyvnDirectorySizeAtPath(dir, fm);
+    }
+
+    unsigned long long freedBytes = (beforeBytes > afterBytes) ? (beforeBytes - afterBytes) : 0;
+
+    *outReportTitle = @"Dọn cache & file rác";
+    *outReportMessage = [NSString stringWithFormat:
+                         @"Đã xử lý %lu mục (Caches, gurd_cache & tmp)\nTrước dọn: %@\nSau dọn: %@\nGiải phóng: %@",
+                         (unsigned long)deletedCount,
+                         dyvnFormatBytes(beforeBytes),
+                         dyvnFormatBytes(afterBytes),
+                         dyvnFormatBytes(freedBytes)];
+}
+
 static NSDictionary<NSString *, NSString *> *dyvnExactDict(void) {
     static NSDictionary<NSString *, NSString *> *dict = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         dict = @{
-            // Tab & màn hình chính
             @"首页": @"Trang chủ",
             @"朋友": @"Bạn bè",
             @"消息": @"Tin nhắn",
@@ -87,7 +239,6 @@ static NSDictionary<NSString *, NSString *> *dyvnExactDict(void) {
             @"喜欢": @"Đã thích",
             @"编辑主页": @"Sửa trang cá nhân",
 
-            // Tương tác & nút chung
             @"赞": @"Thích",
             @"点赞": @"Thích",
             @"评论": @"Bình luận",
@@ -124,7 +275,6 @@ static NSDictionary<NSString *, NSString *> *dyvnExactDict(void) {
             @"不开启": @"Tắt",
             @"仅清屏开启": @"Chỉ bật khi ẩn giao diện",
 
-            // Menu phát & chia sẻ video
             @"倍速": @"Tốc độ phát",
             @"清屏播放": @"Ẩn giao diện xem",
             @"识别图片": @"Nhận diện ảnh",
@@ -141,7 +291,6 @@ static NSDictionary<NSString *, NSString *> *dyvnExactDict(void) {
             @"后台音频设置": @"Cài đặt âm thanh nền",
             @"后台小窗设置": @"Cài đặt cửa sổ nhỏ nền",
 
-            // Trang cá nhân & menu trượt
             @"我的资产": @"Tài sản của tôi",
             @"我的订单": @"Đơn hàng của tôi",
             @"我的钱包": @"Ví của tôi",
@@ -157,7 +306,6 @@ static NSDictionary<NSString *, NSString *> *dyvnExactDict(void) {
             @"切换账号": @"Đổi tài khoản",
             @"退出登录": @"Đăng xuất",
 
-            // Nhóm tiện ích / kinh doanh / giải trí
             @"工具服务": @"Tiện ích & dịch vụ",
             @"小程序": @"Mini app",
             @"我的预约": @"Lịch hẹn của tôi",
@@ -178,7 +326,6 @@ static NSDictionary<NSString *, NSString *> *dyvnExactDict(void) {
             @"社区共建": @"Xây dựng cộng đồng",
             @"视频彩铃": @"Nhạc chờ video",
 
-            // Mục Cài đặt
             @"账号": @"Tài khoản",
             @"通用": @"Chung",
             @"关于": @"Giới thiệu",
@@ -319,65 +466,31 @@ static NSString *dyvnTranslate(NSString *raw) {
     return raw;
 }
 
-static NSString *dyvnCleanTranslateText(NSString *text) {
+static NSString *dyvnFormatCommentPreview(NSString *text) {
     if (![text isKindOfClass:[NSString class]] || text.length == 0) return @"";
 
     NSDictionary<NSString *, NSString *> *exactMap = dyvnExactDict();
-    if (exactMap[text]) return exactMap[text];
-
-    NSDictionary<NSString *, NSString *> *commonExpressions = @{
-        @"今天": @"Hôm nay",
-        @"明天": @"Ngày mai",
-        @"昨天": @"Hôm qua",
-        @"现在": @"Hiện tại",
-        @"一起": @"Cùng nhau",
-        @"什么": @"Cái gì",
-        @"为什么": @"Tại sao",
-        @"怎么": @"Làm sao",
-        @"没有": @"Không có",
-        @"可以": @"Có thể",
-        @"知道": @"Biết",
-        @"喜欢": @"Thích",
-        @"感谢": @"Cảm ơn",
-        @"谢谢": @"Cảm ơn",
-        @"不错": @"Khá ổn",
-        @"厉害": @"Giỏi thật",
-        @"太棒了": @"Tuyệt vời",
-        @"笑死": @"Cười xỉu",
-        @"绷不住了": @"Nhịn cười không nổi",
-        @"家人们": @"Mọi người",
-        @"宝子们": @"Các bạn"
-    };
-
-    NSMutableString *out = [text mutableCopy];
-    BOOL anyTranslated = NO;
-
-    for (NSString *k in commonExpressions) {
-        if ([out containsString:k]) {
-            [out replaceOccurrencesOfString:k
-                                   withString:commonExpressions[k]
-                                      options:0
-                                        range:NSMakeRange(0, out.length)];
-            anyTranslated = YES;
-        }
+    if (exactMap[text]) {
+        return [NSString stringWithFormat:@"%@ (%@)", text, exactMap[text]];
     }
 
+    NSMutableString *out = [text mutableCopy];
+    BOOL matched = NO;
     for (NSArray<NSString *> *pair in dyvnPhraseRules()) {
         NSString *cn = pair[0];
         NSString *vi = pair[1];
         if ([out containsString:cn]) {
             [out replaceOccurrencesOfString:cn
-                                   withString:vi
+                                   withString:[NSString stringWithFormat:@"%@ [%@]", cn, vi]
                                       options:0
                                         range:NSMakeRange(0, out.length)];
-            anyTranslated = YES;
+            matched = YES;
         }
     }
 
-    if (!anyTranslated) {
-        return text;
+    if (!matched) {
+        return [NSString stringWithFormat:@"%@\n   (Chưa có từ điển tự động cho câu này)", text];
     }
-
     return [out copy];
 }
 
@@ -416,8 +529,20 @@ static void dyvnOpenURL(NSString *urlStr) {
     }
 }
 
-static void dyvnCollectChineseStrings(UIView *view, NSMutableArray<NSString *> *bucket, NSMutableSet<NSString *> *seen) {
-    if (!view || view.hidden || view.alpha <= 0.01f) return;
+static BOOL dyvnIsNoiseLabelText(NSString *str) {
+    static NSSet<NSString *> *noiseSet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        noiseSet = [NSSet setWithArray:@[
+            @"赞", @"点赞", @"回复", @"展开", @"收起", @"分享", @"举报", @"复制",
+            @"删除", @"搜索", @"评论", @"作者", @"置顶", @"刚刚", @"分钟前", @"小时前", @"天前"
+        ]];
+    });
+    return [noiseSet containsObject:str];
+}
+
+static void dyvnCollectCommentStrings(UIView *view, NSMutableArray<NSString *> *bucket, NSMutableSet<NSString *> *seen) {
+    if (!view || view.hidden || view.alpha <= 0.01f || view.tag == kDYVNFloatingBtnTag) return;
 
     NSString *candidate = nil;
     if ([view isKindOfClass:[UILabel class]]) {
@@ -426,20 +551,18 @@ static void dyvnCollectChineseStrings(UIView *view, NSMutableArray<NSString *> *
     } else if ([view isKindOfClass:[UITextView class]]) {
         UITextView *tv = (UITextView *)view;
         candidate = tv.text.length > 0 ? tv.text : tv.attributedText.string;
-    } else if ([view isKindOfClass:[UIButton class]]) {
-        candidate = [(UIButton *)view titleForState:UIControlStateNormal];
     }
 
     if (candidate.length >= 2 && dyvnContainsChinese(candidate)) {
         NSString *clean = [candidate stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (clean.length >= 2 && ![seen containsObject:clean]) {
+        if (clean.length >= 2 && !dyvnIsNoiseLabelText(clean) && ![seen containsObject:clean]) {
             [seen addObject:clean];
             [bucket addObject:clean];
         }
     }
 
     for (UIView *sub in view.subviews) {
-        dyvnCollectChineseStrings(sub, bucket, seen);
+        dyvnCollectCommentStrings(sub, bucket, seen);
     }
 }
 
@@ -467,24 +590,23 @@ static void dyvnTranslateCurrentVideoTitle(void) {
 
     NSMutableArray<NSString *> *found = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    dyvnCollectChineseStrings(win, found, seen);
+    dyvnCollectCommentStrings(win, found, seen);
 
     [found sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         return [@(b.length) compare:@(a.length)];
     }];
 
     if (found.count == 0) {
-        dyvnShowResultModal(@"Dịch tiêu đề video", @"Không thấy nội dung chữ tiếng Trung trên khung hiện tại.");
+        dyvnShowResultModal(@"Tiêu đề video", @"Không thấy dòng chữ tiếng Trung nào rõ ràng trên khung hiện tại.");
         return;
     }
 
     NSUInteger limit = MIN((NSUInteger)3, found.count);
     NSMutableString *out = [NSMutableString string];
     for (NSUInteger i = 0; i < limit; i++) {
-        NSString *src = found[i];
-        [out appendFormat:@"• Gốc: %@\n  Nghĩa: %@\n\n", src, dyvnCleanTranslateText(src)];
+        [out appendFormat:@"• %@\n\n", dyvnFormatCommentPreview(found[i])];
     }
-    dyvnShowResultModal(@"Tiêu đề & chữ trên video", out);
+    dyvnShowResultModal(@"Tiêu đề / nội dung video", out);
 }
 
 static void dyvnTranslateVisibleComments(void) {
@@ -493,20 +615,67 @@ static void dyvnTranslateVisibleComments(void) {
 
     NSMutableArray<NSString *> *found = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    dyvnCollectChineseStrings(win, found, seen);
+    dyvnCollectCommentStrings(win, found, seen);
+
+    [found sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [@(b.length) compare:@(a.length)];
+    }];
 
     if (found.count == 0) {
-        dyvnShowResultModal(@"Dịch bình luận", @"Chưa bắt được bình luận tiếng Trung nào đang hiển thị.");
+        dyvnShowResultModal(@"Dịch bình luận", @"Chưa tìm thấy nội dung bình luận tiếng Trung nào trên màn hình.");
         return;
     }
 
     NSUInteger limit = MIN((NSUInteger)6, found.count);
     NSMutableString *out = [NSMutableString string];
     for (NSUInteger i = 0; i < limit; i++) {
-        NSString *src = found[i];
-        [out appendFormat:@"%lu) %@\n   -> %@\n\n", (unsigned long)(i + 1), src, dyvnCleanTranslateText(src)];
+        [out appendFormat:@"%lu. %@\n\n", (unsigned long)(i + 1), dyvnFormatCommentPreview(found[i])];
     }
-    dyvnShowResultModal(@"Bình luận đang hiển thị", out);
+    dyvnShowResultModal(@"Bình luận đang xem", out);
+}
+
+static void dyvnRunJunkCleanerWithReport(void) {
+    NSString *title = nil;
+    NSString *msg = nil;
+    dyvnCleanJunkFiles(&title, &msg);
+    dyvnShowResultModal(title, msg);
+}
+
+static void dyvnShowFontPicker(void) {
+    UIViewController *host = dyvnTopVC();
+    if (!host) return;
+
+    NSInteger cur = dyvnFontMode();
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Chọn kiểu font chữ"
+                                                                  message:[NSString stringWithFormat:@"Đang dùng: %@", dyvnFontModeName(cur)]
+                                                           preferredStyle:UIAlertControllerStyleActionSheet];
+
+    NSArray<NSNumber *> *modes = @[@0, @1, @2, @3];
+    for (NSNumber *num in modes) {
+        NSInteger m = [num integerValue];
+        NSString *label = (m == cur)
+            ? [NSString stringWithFormat:@"✓ %@", dyvnFontModeName(m)]
+            : dyvnFontModeName(m);
+        [sheet addAction:[UIAlertAction actionWithTitle:label
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(__unused UIAlertAction *a) {
+            dyvnSetFontMode(m);
+            [dyvnKeyWindow() setNeedsLayout];
+            [dyvnKeyWindow() layoutIfNeeded];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Đóng"
+                                             style:UIAlertActionStyleCancel
+                                           handler:nil]];
+
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        sheet.popoverPresentationController.sourceView = host.view;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(host.view.bounds),
+                                                                  CGRectGetMidY(host.view.bounds), 1, 1);
+    }
+
+    [host presentViewController:sheet animated:YES completion:nil];
 }
 
 static void dyvnShowQuickTranslateMenu(void) {
@@ -514,7 +683,7 @@ static void dyvnShowQuickTranslateMenu(void) {
     if (!host) return;
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Douyin VN • Dịch nhanh"
-                                                                  message:@"Chọn mục cần dịch"
+                                                                  message:@"Chọn nội dung cần xem"
                                                            preferredStyle:UIAlertControllerStyleActionSheet];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"Dịch tiêu đề video"
@@ -527,6 +696,12 @@ static void dyvnShowQuickTranslateMenu(void) {
                                              style:UIAlertActionStyleDefault
                                            handler:^(__unused UIAlertAction *a) {
         dyvnTranslateVisibleComments();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Dọn cache & file rác"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(__unused UIAlertAction *a) {
+        dyvnRunJunkCleanerWithReport();
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"Ẩn nút dịch nổi"
@@ -587,12 +762,14 @@ static void dyvnShowAuthorMenu(void) {
     BOOL mainOn = dyvnIsEnabled();
     BOOL subOn = dyvnSubTranslateEnabled();
     BOOL floatOn = dyvnFloatingBtnEnabled();
+    NSString *fontName = dyvnFontModeName(dyvnFontMode());
 
     NSString *msg = [NSString stringWithFormat:
-                     @"Dev by Đức Duy (QiCutee)\nViệt hóa: %@ | Cụm ngắn: %@ | Nút dịch VD/Cmt: %@",
+                     @"Dev by Đức Duy (QiCutee)\nViệt hóa: %@ | Cụm ngắn: %@\nNút VD/Cmt: %@ | Font: %@",
                      mainOn ? @"Bật" : @"Tắt",
                      subOn ? @"Bật" : @"Tắt",
-                     floatOn ? @"Bật" : @"Tắt"];
+                     floatOn ? @"Bật" : @"Tắt",
+                     fontName];
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Douyin VN • Menu Tác Giả"
                                                                   message:msg
@@ -620,6 +797,18 @@ static void dyvnShowAuthorMenu(void) {
         } else {
             [[dyvnKeyWindow() viewWithTag:kDYVNFloatingBtnTag] removeFromSuperview];
         }
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Đổi font chữ (%@)", fontName]
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(__unused UIAlertAction *a) {
+        dyvnShowFontPicker();
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Dọn cache & file rác"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(__unused UIAlertAction *a) {
+        dyvnRunJunkCleanerWithReport();
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"Mở TikTok (@qicute1st)"
@@ -723,6 +912,10 @@ static BOOL dyvnIsSettingsTableView(UITableView *tv) {
 %end
 
 %hook UILabel
+- (void)setFont:(UIFont *)font {
+    %orig(dyvnMapFont(font));
+}
+
 - (void)setText:(NSString *)text {
     %orig(dyvnTranslate(text));
 }
@@ -738,6 +931,12 @@ static BOOL dyvnIsSettingsTableView(UITableView *tv) {
         }
     }
     %orig(attributedText);
+}
+%end
+
+%hook UITextView
+- (void)setFont:(UIFont *)font {
+    %orig(dyvnMapFont(font));
 }
 %end
 
