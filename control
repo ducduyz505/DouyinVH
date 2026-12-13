@@ -1,0 +1,8 @@
+Package: com.ducduy.douyinvn
+Name: Douyin VN
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Viet hoa giao dien Douyin va Menu tac gia Duc Duy
+Maintainer: Duc Duy
+Author: Duc Duy
+Section: Tweaks
